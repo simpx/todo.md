@@ -1,0 +1,789 @@
+#!/usr/bin/env python3
+"""
+tdmd-tui — three-pane Textual TUI for the todo.md format.
+
+Format spec (standard markdown, parsed by markdown-it-py):
+
+Elements:
+  # [ ] xxx / - [ ] xxx / 1. [ ] xxx    todo item (checkbox at start)
+  # xxx / - xxx / 1. xxx                category (no checkbox, shows pending count)
+  > key: value                          metadata (key = priority|workspace|eta|ref|owner)
+  > [date] xxx                          log entry
+  > other text                          description (blockquote)
+  plain text                            description
+  ![[path]]                             embed another todo file
+
+See SPEC.md for the full specification.
+
+Usage:
+  tdmd-tui                 open ./todo.md (or $TDMD_FILE)
+  tdmd-tui path/to/foo.md  open a specific file
+"""
+
+import argparse
+import os
+import re
+import subprocess
+import sys
+from datetime import datetime
+
+import markdown_it
+from textual import events
+from textual.app import App, ComposeResult
+from textual.binding import Binding
+from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.reactive import reactive
+from textual.widgets import (
+    Footer,
+    Header,
+    Input,
+    Markdown,
+    OptionList,
+    Static,
+    Tree,
+)
+from textual.widgets.option_list import Option
+from textual.widgets.tree import TreeNode
+from rich.text import Text
+
+
+# ── Parser ────────────────────────────────────────────
+
+METADATA_KEYS = {'priority', 'workspace', 'eta', 'ref', 'owner'}
+LOG_RE = re.compile(r'^\[(\d{4}-\d{2}-\d{2}[\s\d:]*)\]\s+(.*)')
+CHECKBOX_RE = re.compile(r'^\[([ x])\]\s+(.*)')
+EMBED_RE = re.compile(r'^!\[\[(.+?)\]\]\s*$')
+
+
+def _expand_embeds(filepath, seen=None):
+    """Expand ![[path]] embeds recursively.
+
+    Returns (merged_text, line_map) where line_map[i] = (source_file, source_line_1based)
+    for each line in merged_text.
+    """
+    filepath = os.path.realpath(filepath)
+    if seen is None:
+        seen = set()
+    if filepath in seen:
+        return '', []
+    seen.add(filepath)
+
+    with open(filepath) as f:
+        lines = f.readlines()
+
+    merged_lines = []
+    line_map = []
+
+    for i, line in enumerate(lines):
+        m = EMBED_RE.match(line.strip())
+        if m:
+            embed_path = os.path.expanduser(m.group(1))
+            if not os.path.isabs(embed_path):
+                embed_path = os.path.join(os.path.dirname(filepath), embed_path)
+            embed_path = os.path.realpath(embed_path)
+            if os.path.exists(embed_path):
+                sub_text, sub_map = _expand_embeds(embed_path, seen)
+                sub_lines = sub_text.splitlines(keepends=True)
+                merged_lines.extend(sub_lines)
+                line_map.extend(sub_map)
+        else:
+            merged_lines.append(line)
+            line_map.append((filepath, i + 1))
+
+    return ''.join(merged_lines), line_map
+
+
+def parse_todo(filepath):
+    """Parse todo.md using markdown-it-py into a tree structure."""
+    text, line_map = _expand_embeds(filepath)
+
+    md = markdown_it.MarkdownIt()
+    tokens = md.parse(text)
+
+    def _resolve_source(merged_line_0based):
+        if line_map and 0 <= merged_line_0based < len(line_map):
+            return line_map[merged_line_0based]
+        return (None, None)
+
+    items = []
+    stack = []
+    current = None
+    heading_depth = 0
+
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+
+        if tok.type == 'heading_open':
+            depth = int(tok.tag[1])
+            heading_depth = depth
+            inline = tokens[i + 1] if i + 1 < len(tokens) else None
+            content = inline.content.strip() if inline else ''
+
+            line = (tok.map[0] + 1) if tok.map else None
+            end_line = (tok.map[1] + 1) if tok.map else None
+            src_file, src_line = _resolve_source(tok.map[0]) if tok.map else (None, None)
+            m = CHECKBOX_RE.match(content)
+            if m:
+                item = _make_item(depth, 'task', m.group(1), m.group(2), line=line, end_line=end_line,
+                                  source_file=src_file, source_line=src_line)
+            else:
+                item = _make_item(depth, 'category', '', content, line=line, end_line=end_line,
+                                  source_file=src_file, source_line=src_line)
+            item['_is_heading'] = True
+
+            _attach(stack, items, item, depth)
+            current = item
+            i += 3
+            continue
+
+        if tok.type == 'list_item_open':
+            list_nesting = (tok.level + 1) // 2
+            depth = heading_depth + list_nesting
+            line = (tok.map[0] + 1) if tok.map else None
+            end_line = (tok.map[1] + 1) if tok.map else None
+
+            content = ''
+            j = i + 1
+            while j < len(tokens) and tokens[j].type != 'list_item_close':
+                if tokens[j].type == 'inline':
+                    content = tokens[j].content.strip()
+                    break
+                j += 1
+
+            src_file, src_line = _resolve_source(tok.map[0]) if tok.map else (None, None)
+            first_line = content.split('\n')[0] if content else ''
+            m = CHECKBOX_RE.match(first_line)
+            if m:
+                item = _make_item(depth, 'task', m.group(1), m.group(2), line=line, end_line=end_line,
+                                  source_file=src_file, source_line=src_line)
+            else:
+                item = _make_item(depth, 'category', '', first_line, line=line, end_line=end_line,
+                                  source_file=src_file, source_line=src_line)
+
+            _attach(stack, items, item, depth)
+
+            for line in content.split('\n')[1:]:
+                line = line.strip()
+                if line:
+                    item['desc'].append(line)
+
+            current = item
+            i += 1
+            continue
+
+        if tok.type == 'blockquote_open':
+            j = i + 1
+            bq_lines = []
+            while j < len(tokens) and tokens[j].type != 'blockquote_close':
+                if tokens[j].type == 'inline':
+                    bq_lines.extend(tokens[j].content.strip().split('\n'))
+                j += 1
+
+            if current is not None:
+                for line in bq_lines:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    lm = LOG_RE.match(line)
+                    if lm:
+                        current['logs'].append(f"[{lm.group(1)}] {lm.group(2)}")
+                        continue
+                    km = re.match(r'^(\w+):\s*(.*)', line)
+                    if km and km.group(1) in METADATA_KEYS:
+                        current['meta'][km.group(1)] = km.group(2)
+                        continue
+                    current['desc'].append(line)
+
+            i = j + 1
+            continue
+
+        if tok.type == 'inline' and current is not None:
+            for line in tok.content.split('\n'):
+                line = line.strip()
+                if line:
+                    current['desc'].append(line)
+
+        i += 1
+
+    _collapse_empty_categories(items)
+    _compute_section_ranges(items)
+    return items
+
+
+def _compute_section_ranges(items):
+    flat = []
+    def collect(its):
+        for it in its:
+            flat.append(it)
+            collect(it.get('children', []))
+    collect(items)
+    flat.sort(key=lambda x: x.get('line') or 0)
+
+    for i, item in enumerate(flat):
+        if not item.get('line'):
+            continue
+        next_line = None
+        for j in range(i + 1, len(flat)):
+            nxt = flat[j].get('line')
+            if nxt and nxt > item['line']:
+                next_line = nxt
+                break
+        item['section_end'] = next_line
+
+
+def _make_item(depth, item_type, check, title, line=None, end_line=None,
+               source_file=None, source_line=None):
+    return {
+        'depth': depth,
+        'type': item_type,
+        'check': check,
+        'title': title,
+        'meta': {},
+        'logs': [],
+        'children': [],
+        'desc': [],
+        'line': line,
+        'end_line': end_line,
+        'source_file': source_file,
+        'source_line': source_line,
+    }
+
+
+def _attach(stack, items, item, depth):
+    while stack and stack[-1][0] >= depth:
+        stack.pop()
+    if stack:
+        stack[-1][1]['children'].append(item)
+    else:
+        items.append(item)
+    stack.append((depth, item))
+
+
+def _collapse_empty_categories(items):
+    for item in items:
+        if item['children']:
+            _collapse_empty_categories(item['children'])
+            new_children = []
+            for child in item['children']:
+                if (child['type'] == 'category'
+                        and not child.get('_is_heading')
+                        and not child['children']
+                        and not child['logs']):
+                    if child['title'] not in item['desc']:
+                        item['desc'].append(child['title'])
+                    for d in child.get('desc', []):
+                        if d not in item['desc']:
+                            item['desc'].append(d)
+                else:
+                    new_children.append(child)
+            item['children'] = new_children
+
+
+def _extract_section(lines, start_line_1based):
+    start_idx = start_line_1based - 1
+    if start_idx >= len(lines):
+        return []
+    first = lines[start_idx]
+    hm = re.match(r'^(#+)\s', first)
+    level = len(hm.group(1)) if hm else 0
+    result = [lines[start_idx]]
+    for i in range(start_idx + 1, len(lines)):
+        hm2 = re.match(r'^(#+)\s', lines[i])
+        if hm2 and level > 0 and len(hm2.group(1)) <= level:
+            break
+        result.append(lines[i])
+    return result
+
+
+def count_pending(item):
+    count = 0
+    for child in item.get('children', []):
+        if child['type'] == 'task' and child['check'] != 'x':
+            count += 1
+        count += count_pending(child)
+    return count
+
+
+# ── Display helpers ───────────────────────────────────
+
+def make_sidebar_label(item):
+    t = Text()
+    meta = item.get('meta', {})
+    priority = meta.get('priority', '')
+
+    pri_style = ''
+    if priority == 'P0':
+        pri_style = 'bold red'
+    elif priority == 'P1':
+        pri_style = 'yellow'
+
+    if item['type'] == 'task':
+        if item['check'] == 'x':
+            t.append(' ✓ ', 'green dim')
+            t.append(item['title'], 'dim strike')
+        else:
+            t.append(' ○ ', pri_style or 'white')
+            t.append(item['title'], pri_style or 'bold')
+    else:
+        pending = count_pending(item)
+        if pending > 0:
+            t.append(f' {pending} ', 'yellow bold')
+        else:
+            t.append(' ✓ ', 'green dim')
+        t.append(item['title'], pri_style or 'bold')
+
+    if priority and item.get('check') != 'x':
+        t.append(f'  {priority}', 'dim')
+
+    return t
+
+
+def make_tree_label(item):
+    label = Text()
+    meta = item.get('meta', {})
+    priority = meta.get('priority', '')
+
+    pri_style = ''
+    if priority == 'P0':
+        pri_style = 'bold red'
+    elif priority == 'P1':
+        pri_style = 'yellow'
+    elif priority in ('P2', 'P3'):
+        pri_style = 'dim'
+
+    if item['type'] == 'task':
+        if item['check'] == 'x':
+            label.append('✓ ', 'green dim')
+            label.append(item['title'], 'dim strike')
+        else:
+            label.append('○ ', pri_style or '')
+            label.append(item['title'], pri_style or '')
+    else:
+        pending = count_pending(item)
+        if pending > 0:
+            label.append(f'({pending}) ', 'yellow bold')
+        else:
+            label.append('(0) ', 'dim')
+        label.append(item['title'], 'bold')
+
+    if 'workspace' in meta:
+        label.append(f'  [{meta["workspace"]}]', 'cyan')
+    if 'eta' in meta:
+        label.append(f'  ⏰{meta["eta"]}', 'magenta')
+
+    return label
+
+
+def build_tree(node, items):
+    for item in items:
+        label = make_tree_label(item)
+        if item['children']:
+            child_node = node.add(label, data=item, expand=True)
+            build_tree(child_node, item['children'])
+            for log in item.get('logs', [])[-2:]:
+                log_label = Text()
+                log_label.append(f'  📝 {log}', 'dim italic')
+                child_node.add_leaf(log_label)
+        else:
+            leaf = node.add(label, data=item)
+            for log in item.get('logs', [])[-2:]:
+                log_label = Text()
+                log_label.append(f'  📝 {log}', 'dim italic')
+                leaf.add_leaf(log_label)
+
+
+def render_detail_md(item):
+    lines = []
+    meta = item.get('meta', {})
+
+    if item['type'] == 'task':
+        check = 'x' if item['check'] == 'x' else ' '
+        lines.append(f'# [{check}] {item["title"]}')
+    else:
+        lines.append(f'# {item["title"]}')
+    lines.append('')
+
+    meta_parts = []
+    if 'priority' in meta:
+        meta_parts.append(f'**{meta["priority"]}**')
+    if 'workspace' in meta:
+        meta_parts.append(f'`ws:{meta["workspace"]}`')
+    if 'eta' in meta:
+        meta_parts.append(f'⏰ {meta["eta"]}')
+    for k, v in meta.items():
+        if k not in ('priority', 'workspace', 'eta'):
+            meta_parts.append(f'{k}: {v}')
+    if meta_parts:
+        lines.append(' · '.join(meta_parts))
+        lines.append('')
+
+    if item.get('desc'):
+        for d in item['desc']:
+            lines.append(d)
+        lines.append('')
+
+    if item.get('logs'):
+        lines.append('---')
+        lines.append('### Log')
+        for log in item['logs']:
+            lines.append(f'- {log}')
+        lines.append('')
+
+    children = item.get('children', [])
+    if children:
+        pending = count_pending(item)
+        done_count = sum(1 for c in children if c.get('check') == 'x')
+        parts = [f'{len(children)} items']
+        if pending > 0:
+            parts.append(f'{pending} pending')
+        if done_count > 0:
+            parts.append(f'{done_count} done')
+        lines.append('---')
+        lines.append(' · '.join(parts))
+
+    return '\n'.join(lines)
+
+
+# ── TUI App ──────────────────────────────────────────
+
+class TodoApp(App):
+    TITLE = "tdmd"
+
+    CSS = """
+    #main { layout: horizontal; height: 1fr; }
+    #sidebar { width: 30; min-width: 22; max-width: 45; }
+    #todo-tree { width: 2fr; min-width: 25; }
+    #detail { width: 3fr; min-width: 35; }
+    #detail-md { padding: 1 2; }
+    Header { background: $surface-lighten-1; }
+    Footer { background: $surface-lighten-1; }
+    #input-bar { dock: bottom; height: 3; display: none; }
+    #input-bar.visible { display: block; }
+    #input-label { height: 1; padding: 0 1; }
+    #input-field { height: 1; }
+    """
+
+    BINDINGS = [
+        Binding("q", "quit", "Quit"),
+        Binding("r", "reload", "Reload"),
+        Binding("e", "edit", "Edit"),
+        Binding("x", "toggle_check", "Toggle"),
+        Binding("j", "cursor_down", "Down", show=False),
+        Binding("k", "cursor_up", "Up", show=False),
+        Binding("l", "focus_right", "Right", show=False),
+        Binding("h", "focus_left", "Left", show=False),
+        Binding("ctrl+d", "half_page_down", "½ Down", show=False),
+        Binding("ctrl+u", "half_page_up", "½ Up", show=False),
+        Binding("a", "add_task", "Add", priority=True),
+        Binding("n", "add_log", "Log", priority=True),
+        Binding("tab", "focus_next_panel", "Next"),
+    ]
+
+    selected_category = reactive(0)
+
+    def __init__(self, filepath):
+        super().__init__()
+        self.filepath = filepath
+        self._input_mode = None
+        self._items = []
+        self._focus_col = "sidebar"
+
+    def compose(self) -> ComposeResult:
+        yield Header(show_clock=True)
+        with Horizontal(id="main"):
+            yield OptionList(id="sidebar")
+            yield Tree("", id="todo-tree")
+            with VerticalScroll(id="detail"):
+                yield Markdown(id="detail-md")
+        with Vertical(id="input-bar"):
+            yield Static("", id="input-label")
+            yield Input(id="input-field")
+        yield Footer()
+
+    def on_mount(self):
+        self.sub_title = self.filepath
+        self._load_all()
+        self._update_focus_visual()
+
+    def _load_all(self):
+        self._items = parse_todo(self.filepath)
+        sidebar = self.query_one("#sidebar", OptionList)
+        sidebar.clear_options()
+        for i, item in enumerate(self._items):
+            sidebar.add_option(Option(make_sidebar_label(item), id=str(i)))
+        if self._items:
+            sidebar.highlighted = self.selected_category
+        self._load_middle_tree()
+
+    def _load_middle_tree(self):
+        if not self._items or self.selected_category >= len(self._items):
+            return
+        item = self._items[self.selected_category]
+        tree = self.query_one("#todo-tree", Tree)
+        tree.clear()
+        tree.root.set_label(Text(item['title'], 'bold'))
+        tree.root.data = item
+        tree.root.expand()
+        build_tree(tree.root, item.get('children', []))
+        for log in item.get('logs', [])[-2:]:
+            log_label = Text()
+            log_label.append(f'  📝 {log}', 'dim italic')
+            tree.root.add_leaf(log_label)
+        self._update_detail(item)
+
+    def _update_detail(self, item):
+        md_widget = self.query_one("#detail-md", Markdown)
+        if not item:
+            md_widget.update("*Select a task to see details*")
+            return
+
+        src_file = item.get('source_file') or self.filepath
+        start = item.get('source_line') or item.get('line')
+        end = item.get('section_end')
+        if start:
+            with open(src_file, 'r') as f:
+                all_lines = f.readlines()
+            if item.get('source_file'):
+                section = _extract_section(all_lines, start)
+            else:
+                section = all_lines[start - 1 : (end - 1) if end else len(all_lines)]
+            md_widget.update(''.join(section))
+        else:
+            md_widget.update(render_detail_md(item))
+
+    def _update_focus_visual(self):
+        if self._focus_col == "sidebar":
+            self.query_one("#sidebar", OptionList).focus()
+        elif self._focus_col == "tree":
+            self.query_one("#todo-tree", Tree).focus()
+        elif self._focus_col == "detail":
+            self.query_one("#detail", VerticalScroll).focus()
+
+    # ── Navigation ────────────────────────────────────
+
+    def on_option_list_option_highlighted(self, event):
+        if event.option and event.option.id is not None:
+            idx = int(event.option.id)
+            if idx != self.selected_category:
+                self.selected_category = idx
+                self._load_middle_tree()
+
+    def on_tree_node_highlighted(self, event):
+        if event.node.data:
+            self._update_detail(event.node.data)
+
+    def action_focus_next_panel(self):
+        cols = ["sidebar", "tree", "detail"]
+        idx = cols.index(self._focus_col) if self._focus_col in cols else 0
+        self._focus_col = cols[(idx + 1) % len(cols)]
+        self._update_focus_visual()
+
+    def action_focus_right(self):
+        cols = ["sidebar", "tree", "detail"]
+        idx = cols.index(self._focus_col)
+        if idx < len(cols) - 1:
+            self._focus_col = cols[idx + 1]
+            self._update_focus_visual()
+
+    def action_focus_left(self):
+        cols = ["sidebar", "tree", "detail"]
+        idx = cols.index(self._focus_col)
+        if idx > 0:
+            self._focus_col = cols[idx - 1]
+            self._update_focus_visual()
+
+    def action_cursor_down(self):
+        if self._focus_col == "sidebar":
+            self.query_one("#sidebar", OptionList).action_cursor_down()
+        elif self._focus_col == "tree":
+            self.query_one("#todo-tree", Tree).action_cursor_down()
+        elif self._focus_col == "detail":
+            self.query_one("#detail", VerticalScroll).scroll_down()
+
+    def action_cursor_up(self):
+        if self._focus_col == "sidebar":
+            self.query_one("#sidebar", OptionList).action_cursor_up()
+        elif self._focus_col == "tree":
+            self.query_one("#todo-tree", Tree).action_cursor_up()
+        elif self._focus_col == "detail":
+            self.query_one("#detail", VerticalScroll).scroll_up()
+
+    def action_half_page_down(self):
+        if self._focus_col == "sidebar":
+            for _ in range(5):
+                self.query_one("#sidebar", OptionList).action_cursor_down()
+        elif self._focus_col == "tree":
+            tree = self.query_one("#todo-tree", Tree)
+            for _ in range(10):
+                tree.action_cursor_down()
+        elif self._focus_col == "detail":
+            self.query_one("#detail", VerticalScroll).scroll_page_down()
+
+    def action_half_page_up(self):
+        if self._focus_col == "sidebar":
+            for _ in range(5):
+                self.query_one("#sidebar", OptionList).action_cursor_up()
+        elif self._focus_col == "tree":
+            tree = self.query_one("#todo-tree", Tree)
+            for _ in range(10):
+                tree.action_cursor_up()
+        elif self._focus_col == "detail":
+            self.query_one("#detail", VerticalScroll).scroll_page_up()
+
+    def action_reload(self):
+        self._load_all()
+        self._update_focus_visual()
+        self.notify("Reloaded")
+
+    async def action_edit(self):
+        editor = os.environ.get('EDITOR', 'vi')
+        item = self._get_current_item()
+        src_file = item.get('source_file') if item else None
+        src_line = item.get('source_line') if item else None
+        target_file = src_file or self.filepath
+        with self.suspend():
+            if src_line:
+                os.system(f'{editor} "+normal {src_line}Gzz" {target_file}')
+            else:
+                os.system(f'{editor} {target_file}')
+        self._load_all()
+
+    # ── Inline input ──────────────────────────────────
+
+    def _show_input(self, mode, label):
+        self._input_mode = mode
+        self.query_one("#input-bar").add_class("visible")
+        self.query_one("#input-label", Static).update(label)
+        field = self.query_one("#input-field", Input)
+        field.value = ""
+        field.focus()
+
+    def _hide_input(self):
+        self._input_mode = None
+        self.query_one("#input-bar").remove_class("visible")
+        self._update_focus_visual()
+
+    def action_add_task(self):
+        self._show_input("add", "New task:")
+
+    def action_add_log(self):
+        item = self._get_current_item()
+        if not item:
+            self.notify("Select a task first", severity="warning")
+            return
+        self._show_input("log", f"Log → {item['title']}:")
+
+    def on_input_submitted(self, event):
+        value = event.value.strip()
+        if not value:
+            self._hide_input()
+            return
+        if self._input_mode == "add":
+            self._do_add(value)
+        elif self._input_mode == "log":
+            self._do_log(value)
+        self._hide_input()
+        self._load_all()
+
+    def on_key(self, event):
+        if self._input_mode and event.key == "escape":
+            self._hide_input()
+            event.prevent_default()
+
+    def _do_add(self, title):
+        with open(self.filepath, 'a') as f:
+            f.write(f'\n# [ ] {title}\n')
+        self.notify(f"Added: {title}")
+
+    def _do_log(self, msg):
+        item = self._get_current_item()
+        if not item:
+            return
+        title = item['title']
+        target_file = item.get('source_file') or self.filepath
+
+        with open(target_file, 'r') as f:
+            lines = f.readlines()
+
+        target = None
+        for i, line in enumerate(lines):
+            if title in line and ('[' in line) and (
+                line.strip().startswith('#')
+                or line.strip().startswith('- [')
+                or re.match(r'^\d+\.\s+\[', line.strip())
+            ):
+                target = i
+                break
+
+        if target is None:
+            return
+
+        insert_at = len(lines)
+        for i in range(target + 1, len(lines)):
+            stripped = lines[i].strip()
+            if stripped.startswith('#'):
+                insert_at = i
+                break
+            if re.match(r'^[-\d].*\[([ x])\]', stripped):
+                insert_at = i
+                break
+
+        now = datetime.now().strftime('%Y-%m-%d %H:%M')
+        lines.insert(insert_at, f'> [{now}] {msg}\n')
+
+        with open(target_file, 'w') as f:
+            f.writelines(lines)
+        self.notify(f"Logged: {msg}")
+
+    # ── Toggle checkbox ───────────────────────────────
+
+    def _get_current_item(self):
+        if self._focus_col == "sidebar":
+            if self._items and self.selected_category < len(self._items):
+                return self._items[self.selected_category]
+        else:
+            tree = self.query_one("#todo-tree", Tree)
+            node = tree.cursor_node
+            if node and node.data:
+                return node.data
+        return None
+
+    def action_toggle_check(self):
+        item = self._get_current_item()
+        if item is None or item['type'] != 'task':
+            return
+        title = item['title']
+        check = item['check'] != 'x'
+        self._toggle_in_file(title, check, source_file=item.get('source_file'))
+        self._load_all()
+        self._update_focus_visual()
+        self.notify(f"{'Done' if check else 'Reopened'}: {title}")
+
+    def _toggle_in_file(self, title, check, source_file=None):
+        target = source_file or self.filepath
+        with open(target, 'r') as f:
+            content = f.read()
+        if check:
+            content = content.replace(f'[ ] {title}', f'[x] {title}', 1)
+        else:
+            content = content.replace(f'[x] {title}', f'[ ] {title}', 1)
+        with open(target, 'w') as f:
+            f.write(content)
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument('file', nargs='?', help='path to todo.md (default: $TDMD_FILE or ./todo.md)')
+    args = p.parse_args()
+
+    path = args.file or os.environ.get('TDMD_FILE') or './todo.md'
+    if not os.path.exists(path):
+        print(f"tdmd-tui: file not found: {path}", file=sys.stderr)
+        sys.exit(1)
+
+    TodoApp(path).run()
+
+
+if __name__ == '__main__':
+    main()

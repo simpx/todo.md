@@ -1,0 +1,366 @@
+#!/usr/bin/env bash
+# tdmd — minimal CLI for the todo.md format
+#
+# Data file: $TDMD_FILE (default: ./todo.md)
+# Commands: list (default) | add | log | done | cat | edit | help
+
+set -euo pipefail
+
+TODO_FILE="${TDMD_FILE:-./todo.md}"
+
+# ── Colors ────────────────────────────────────────────
+if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
+    C_RESET='\033[0m'
+    C_BOLD='\033[1m'
+    C_DIM='\033[2m'
+    C_GRAY='\033[90m'
+    C_RED='\033[31m'
+    C_GREEN='\033[32m'
+    C_YELLOW='\033[33m'
+    C_CYAN='\033[36m'
+    C_MAGENTA='\033[35m'
+else
+    C_RESET='' C_BOLD='' C_DIM='' C_GRAY=''
+    C_RED='' C_GREEN='' C_YELLOW='' C_CYAN='' C_MAGENTA=''
+fi
+
+die() { echo "tdmd: $*" >&2; exit 1; }
+
+ensure_file() {
+    if [ ! -f "$TODO_FILE" ]; then
+        touch "$TODO_FILE" || die "cannot create $TODO_FILE"
+    fi
+}
+
+# ── list ──────────────────────────────────────────────
+
+cmd_list() {
+    ensure_file
+    [ -s "$TODO_FILE" ] || { echo "no todos in $TODO_FILE"; return; }
+
+    local -a items_type=() items_level=() items_check=() items_title=()
+    local -a items_ws=() items_pri=() items_eta=()
+    local -a items_logs=()
+    local idx=-1
+
+    while IFS= read -r line; do
+        if [[ "$line" =~ ^(#+)\ \[(.)\]\ (.*) ]]; then
+            idx=$((idx + 1))
+            items_type[$idx]="task"
+            items_level[$idx]="${BASH_REMATCH[1]}"
+            items_check[$idx]="${BASH_REMATCH[2]}"
+            items_title[$idx]="${BASH_REMATCH[3]}"
+            items_ws[$idx]="" ; items_pri[$idx]="" ; items_eta[$idx]=""
+            items_logs[$idx]=""
+        elif [[ "$line" =~ ^(#+)\ ([^[].+) ]]; then
+            idx=$((idx + 1))
+            items_type[$idx]="category"
+            items_level[$idx]="${BASH_REMATCH[1]}"
+            items_check[$idx]=""
+            items_title[$idx]="${BASH_REMATCH[2]}"
+            items_ws[$idx]="" ; items_pri[$idx]="" ; items_eta[$idx]=""
+            items_logs[$idx]=""
+        elif [[ "$line" =~ ^\>\ *(.*) ]] && [ "$idx" -ge 0 ]; then
+            local meta="${BASH_REMATCH[1]}"
+            if   [[ "$meta" =~ ^workspace:\ *(.*) ]]; then items_ws[$idx]="${BASH_REMATCH[1]}"
+            elif [[ "$meta" =~ ^priority:\ *(.*) ]];  then items_pri[$idx]="${BASH_REMATCH[1]}"
+            elif [[ "$meta" =~ ^eta:\ *(.*) ]];       then items_eta[$idx]="${BASH_REMATCH[1]}"
+            elif [[ "$meta" =~ ^\[(.+)\]\ (.*) ]]; then
+                local log="${BASH_REMATCH[1]} ${BASH_REMATCH[2]}"
+                if [ -n "${items_logs[$idx]}" ]; then
+                    items_logs[$idx]="${items_logs[$idx]}|${log}"
+                else
+                    items_logs[$idx]="$log"
+                fi
+            fi
+        fi
+    done < "$TODO_FILE"
+
+    [ "$idx" -lt 0 ] && { echo "no todos in $TODO_FILE"; return; }
+
+    local -a counters=(0 0 0 0 0 0 0 0 0 0)
+    local i
+    for i in $(seq 0 $idx); do
+        local level="${items_level[$i]}"
+        local depth=${#level}
+
+        counters[$depth]=$((counters[$depth] + 1))
+        local d=$((depth + 1))
+        while [ "$d" -le 9 ]; do counters[$d]=0; d=$((d + 1)); done
+
+        local num=""
+        for d in $(seq 1 $depth); do
+            if [ -z "$num" ]; then num="${counters[$d]}"; else num="${num}.${counters[$d]}"; fi
+        done
+
+        local indent="" pad=$((depth - 1))
+        while [ "$pad" -gt 0 ]; do indent="${indent}  "; pad=$((pad - 1)); done
+
+        if [ "${items_type[$i]}" = "category" ]; then
+            local count=0 j=$((i + 1))
+            local my_hashes="${#level}"
+            while [ "$j" -le "$idx" ]; do
+                local sub_hashes="${#items_level[$j]}"
+                [ "$sub_hashes" -le "$my_hashes" ] && break
+                if [ "${items_type[$j]}" = "task" ] && [ "${items_check[$j]}" != "x" ]; then
+                    count=$((count + 1))
+                fi
+                j=$((j + 1))
+            done
+            print_category "$num" "$indent" "${items_title[$i]}" "$count" "${items_ws[$i]}" "${items_eta[$i]}"
+        else
+            print_task "$num" "$indent" "${items_check[$i]}" "${items_title[$i]}" \
+                       "${items_ws[$i]}" "${items_pri[$i]}" "${items_eta[$i]}"
+        fi
+
+        if [ -n "${items_logs[$i]}" ]; then
+            local -a log_arr=()
+            IFS='|' read -ra log_arr <<< "${items_logs[$i]}"
+            print_logs "$indent" "${log_arr[@]}"
+        fi
+    done
+}
+
+print_logs() {
+    local indent="$1"; shift
+    local count=$# start=1
+    [ "$count" -gt 2 ] && start=$((count - 1))
+    local i=0
+    for log in "$@"; do
+        i=$((i + 1))
+        [ "$i" -lt "$start" ] && continue
+        printf "${indent}    ${C_GRAY}%s${C_RESET}\n" "$log"
+    done
+}
+
+print_category() {
+    local num="$1" indent="$2" title="$3" count="$4" ws="$5" eta="$6"
+    local ws_str="" eta_str=""
+    [ -n "$ws" ]  && ws_str="  ${C_CYAN}[${ws}]${C_RESET}"
+    [ -n "$eta" ] && eta_str="  ${C_MAGENTA}⏰${eta}${C_RESET}"
+    local count_str
+    if [ "$count" -gt 0 ]; then
+        count_str="${C_YELLOW}(${count})${C_RESET} "
+    else
+        count_str="${C_DIM}(0)${C_RESET} "
+    fi
+    printf "${indent}${C_DIM}%s.${C_RESET} %s${C_BOLD}%s${C_RESET}%s%s\n" \
+           "$num" "$count_str" "$title" "$ws_str" "$eta_str"
+}
+
+print_task() {
+    local num="$1" indent="$2" check="$3" title="$4" ws="$5" pri="$6" eta="$7"
+    local ws_str="" pri_str="" eta_str="" pri_color=""
+    [ -n "$ws" ]  && ws_str="  ${C_CYAN}[${ws}]${C_RESET}"
+    [ -n "$eta" ] && eta_str="  ${C_MAGENTA}⏰${eta}${C_RESET}"
+    case "$pri" in
+        P0) pri_color="$C_RED";    pri_str=" ${C_RED}${C_BOLD}P0${C_RESET}" ;;
+        P1) pri_color="$C_YELLOW"; pri_str=" ${C_YELLOW}P1${C_RESET}" ;;
+        P2) pri_str=" ${C_DIM}P2${C_RESET}" ;;
+        P3) pri_str=" ${C_DIM}P3${C_RESET}" ;;
+    esac
+
+    if [ "$check" = "x" ]; then
+        printf "${indent}${C_DIM}%s.${C_RESET} ${C_GRAY}[x] %s${C_RESET}\n" "$num" "$title"
+    elif [ -z "$indent" ]; then
+        if [ -n "$pri_color" ]; then
+            printf "${C_DIM}%s.${C_RESET} %s${C_BOLD}[ ] %s${C_RESET}%s%s%s\n" \
+                   "$num" "$pri_color" "$title" "$pri_str" "$ws_str" "$eta_str"
+        else
+            printf "${C_DIM}%s.${C_RESET} ${C_BOLD}[ ] %s${C_RESET}%s%s%s\n" \
+                   "$num" "$title" "$pri_str" "$ws_str" "$eta_str"
+        fi
+    else
+        printf "${indent}${C_DIM}%s.${C_RESET} [ ] %s%s%s\n" \
+               "$num" "$title" "$ws_str" "$eta_str"
+    fi
+}
+
+# ── helpers (mutation) ────────────────────────────────
+
+find_task_line() {
+    local task="$1" line_num=""
+    if [[ "$task" =~ ^[0-9]+(\.[0-9]+)*$ ]]; then
+        local -a counters=(0 0 0 0 0 0 0 0 0 0)
+        local ln=0
+        while IFS= read -r l; do
+            ln=$((ln + 1))
+            if [[ "$l" =~ ^(#+)\ \[.\] ]] || [[ "$l" =~ ^(#+)\ [^\[] ]]; then
+                local depth=${#BASH_REMATCH[1]}
+                counters[$depth]=$((counters[$depth] + 1))
+                local d=$((depth + 1))
+                while [ "$d" -le 9 ]; do counters[$d]=0; d=$((d + 1)); done
+                local num=""
+                for d in $(seq 1 $depth); do
+                    if [ -z "$num" ]; then num="${counters[$d]}"; else num="${num}.${counters[$d]}"; fi
+                done
+                [ "$task" = "$num" ] && { line_num=$ln; break; }
+            fi
+        done < "$TODO_FILE"
+    else
+        line_num=$(grep -ni -- "$task" "$TODO_FILE" 2>/dev/null \
+                   | grep -E '^[0-9]+:#+ \[.\]' | head -1 | cut -d: -f1 || true)
+    fi
+    echo "$line_num"
+}
+
+find_insert_point() {
+    local line_num="$1"
+    local total; total=$(wc -l < "$TODO_FILE")
+    local insert_at="$total" i=$((line_num + 1))
+    while [ "$i" -le "$total" ]; do
+        local l; l=$(sed -n "${i}p" "$TODO_FILE")
+        if [[ "$l" =~ ^#{1,9}\  ]]; then insert_at=$((i - 1)); break; fi
+        i=$((i + 1))
+    done
+    echo "$insert_at"
+}
+
+# ── add ───────────────────────────────────────────────
+
+cmd_add() {
+    local title="$*"
+    [ -z "$title" ] && die "usage: tdmd add <title>"
+    ensure_file
+    [ -s "$TODO_FILE" ] && echo "" >> "$TODO_FILE"
+    echo "# [ ] $title" >> "$TODO_FILE"
+    echo "added: $title"
+}
+
+# ── log ───────────────────────────────────────────────
+
+cmd_log() {
+    local task="${1:-}"; shift 2>/dev/null || true
+    local msg="$*"
+    [ -z "$task" ] && die "usage: tdmd log <task> <message>"
+    ensure_file
+
+    if [ -z "$msg" ]; then
+        # single-arg form: treat the whole thing as a free log line (no task)
+        echo "- [$(date '+%Y-%m-%d %H:%M')] $task" >> "$TODO_FILE"
+        echo "logged."
+        return
+    fi
+
+    local line_num; line_num=$(find_task_line "$task")
+    [ -z "$line_num" ] && die "task '$task' not found"
+
+    local insert_at; insert_at=$(find_insert_point "$line_num")
+    sed -i.bak "${insert_at}a\\
+> [$(date '+%Y-%m-%d %H:%M')] ${msg}" "$TODO_FILE"
+    rm -f "${TODO_FILE}.bak"
+    echo "logged to: $task"
+}
+
+# ── done ──────────────────────────────────────────────
+
+cmd_done() {
+    local task="${1:-}"
+    [ -z "$task" ] && die "usage: tdmd done <task>"
+    ensure_file
+
+    local line_num; line_num=$(find_task_line "$task")
+    [ -z "$line_num" ] && die "task '$task' not found"
+
+    local heading; heading=$(sed -n "${line_num}p" "$TODO_FILE")
+    if [[ "$heading" =~ \[x\] ]]; then echo "already done."; return; fi
+
+    sed -i.bak "${line_num}s/\[ \]/[x]/" "$TODO_FILE"
+    local insert_at; insert_at=$(find_insert_point "$line_num")
+    sed -i.bak "${insert_at}a\\
+> [$(date '+%Y-%m-%d %H:%M')] done" "$TODO_FILE"
+    rm -f "${TODO_FILE}.bak"
+
+    local title; title=$(echo "$heading" | sed 's/^#* \[.\] //')
+    echo "$title [x]"
+}
+
+# ── cat ───────────────────────────────────────────────
+# Expand ![[path]] embeds and print, annotating source.
+
+cmd_cat() {
+    ensure_file
+    python3 - "$TODO_FILE" <<'PY'
+import os, re, sys
+
+EMBED_RE = re.compile(r'^!\[\[(.+?)\]\]\s*$')
+
+def expand(path, seen):
+    path = os.path.realpath(path)
+    if path in seen:
+        return [], []
+    seen.add(path)
+    try:
+        with open(path) as f:
+            lines = f.readlines()
+    except OSError:
+        return [], []
+    out_lines, out_map = [], []
+    for i, line in enumerate(lines):
+        m = EMBED_RE.match(line.strip())
+        if m:
+            embed = os.path.expanduser(m.group(1))
+            if not os.path.isabs(embed):
+                embed = os.path.join(os.path.dirname(path), embed)
+            sub_lines, sub_map = expand(embed, seen)
+            out_lines.extend(sub_lines)
+            out_map.extend(sub_map)
+        else:
+            out_lines.append(line)
+            out_map.append((path, i + 1))
+    return out_lines, out_map
+
+lines, mapping = expand(sys.argv[1], set())
+cur = None
+for line, (src, _) in zip(lines, mapping):
+    if src != cur:
+        cur = src
+        print(f'<!-- source: {src} -->')
+    sys.stdout.write(line)
+PY
+}
+
+# ── edit ──────────────────────────────────────────────
+
+cmd_edit() {
+    ensure_file
+    exec "${EDITOR:-vi}" "$TODO_FILE"
+}
+
+# ── help ──────────────────────────────────────────────
+
+cmd_help() {
+    cat <<EOF
+tdmd — minimal CLI for the todo.md format
+
+usage: tdmd [command]
+
+  tdmd                       list todos (default)
+  tdmd add "title"           add a top-level task
+  tdmd log <task> "msg"      append a log entry to a task
+  tdmd done <task>           mark a task done
+  tdmd cat                   expand ![[]] embeds and print
+  tdmd edit                  open the file in \$EDITOR
+  tdmd help                  show this help
+
+<task> may be a hierarchical number (e.g. 1.2) or a substring of the title.
+
+format reference: see SPEC.md
+data file: \$TDMD_FILE  (current: $TODO_FILE)
+EOF
+}
+
+# ── main ──────────────────────────────────────────────
+
+cmd="${1:-}"
+[ -n "$cmd" ] && shift
+case "$cmd" in
+    ""|list|ls)         cmd_list "$@" ;;
+    add)                cmd_add  "$@" ;;
+    log)                cmd_log  "$@" ;;
+    done)               cmd_done "$@" ;;
+    cat)                cmd_cat  "$@" ;;
+    edit)               cmd_edit "$@" ;;
+    help|-h|--help)     cmd_help ;;
+    *)                  die "unknown command: $cmd (try 'tdmd help')" ;;
+esac
